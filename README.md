@@ -176,9 +176,9 @@ python3 scripts/invoke_bedrock.py --guardrail-id <GuardrailId output> \
 ## Lab 6: CI/CD with OIDC (Thu 31 Dec)
 
 ```bash
-# 1. Push this repo to GitHub (e.g. demab14/cloudcycle-lab)
+# 1. Push this repo to GitHub (e.g. demab14/aws-cdk-secure-data-platform)
 # 2. Create the OIDC provider + deploy role
-npx cdk deploy CcLab-GithubOidc -c githubRepo=demab14/cloudcycle-lab
+npx cdk deploy CcLab-GithubOidc -c githubRepo=demab14/aws-cdk-secure-data-platform
 # 3. In GitHub: Settings -> Secrets -> Actions -> AWS_DEPLOY_ROLE_ARN = <GithubDeployRoleArn output>
 # 4. Settings -> Environments -> create "lab" with yourself as required reviewer
 ```
