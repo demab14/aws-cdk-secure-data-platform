@@ -39,6 +39,8 @@ export class GithubOidcStack extends cdk.Stack {
           'token.actions.githubusercontent.com:sub': [
             `repo:${props.githubRepo}:ref:refs/heads/main`,
             `repo:${props.githubRepo}:pull_request`,
+            // Jobs that use a GitHub environment present this subject instead of the branch ref
+            `repo:${props.githubRepo}:environment:lab`,
           ],
         },
       }),
