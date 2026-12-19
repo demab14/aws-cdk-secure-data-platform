@@ -30,6 +30,12 @@ export class GithubOidcStack extends cdk.Stack {
           clientIds: ['sts.amazonaws.com'],
         });
 
+    // GitHub can send an 'immutable' subject that includes owner/repo IDs, e.g.
+    //   repo:demab14@246435927/my-repo@1503786019:environment:lab
+    // Check yours with: gh api repos/OWNER/REPO/actions/oidc/customization/sub  (sub_claim_prefix)
+    // and pass it with -c githubSubPrefix=...  Falls back to the classic repo:owner/name form.
+    const subPrefix: string = this.node.tryGetContext('githubSubPrefix') ?? `repo:${props.githubRepo}`;
+
     const role = new iam.Role(this, 'GithubDeployRole', {
       roleName: 'cclab-github-deploy',
       maxSessionDuration: cdk.Duration.hours(1),
@@ -37,10 +43,10 @@ export class GithubOidcStack extends cdk.Stack {
         StringEquals: { 'token.actions.githubusercontent.com:aud': 'sts.amazonaws.com' },
         StringLike: {
           'token.actions.githubusercontent.com:sub': [
-            `repo:${props.githubRepo}:ref:refs/heads/main`,
-            `repo:${props.githubRepo}:pull_request`,
+            `${subPrefix}:ref:refs/heads/main`,
+            `${subPrefix}:pull_request`,
             // Jobs that use a GitHub environment present this subject instead of the branch ref
-            `repo:${props.githubRepo}:environment:lab`,
+            `${subPrefix}:environment:lab`,
           ],
         },
       }),
