@@ -1,0 +1,17 @@
+{
+  "$schema": "http://json-schema.org/draft-04/schema#",
+  "title": "SensorReading",
+  "description": "A single reading from a concrete truck sensor. v1.",
+  "type": "object",
+  "required": ["readingId", "truckId", "timestamp", "temperatureC", "slumpMm"],
+  "properties": {
+    "readingId":    { "type": "string" },
+    "truckId":      { "type": "string" },
+    "timestamp":    { "type": "string", "format": "date-time" },
+    "temperatureC": { "type": "number" },
+    "slumpMm":      { "type": "number" },
+    "drumRpm":      { "type": "number" },
+    "siteId":       { "type": "string" }
+  },
+  "additionalProperties": false
+}

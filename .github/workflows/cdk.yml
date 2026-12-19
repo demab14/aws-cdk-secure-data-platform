@@ -1,0 +1,80 @@
+name: cdk
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+# OIDC: GitHub gets a short-lived token, AWS swaps it for temporary credentials.
+# No AWS access keys are stored in GitHub.
+permissions:
+  id-token: write
+  contents: read
+  pull-requests: write
+
+env:
+  AWS_REGION: eu-west-2
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm }
+      - run: npm ci
+      - run: npx tsc --noEmit
+      - run: npm run check:validator
+
+      - name: Block breaking schema changes
+        if: github.event_name == 'pull_request'
+        run: |
+          for f in $(git diff --name-only origin/${{ github.base_ref }}...HEAD -- 'schemas/*.json'); do
+            if git cat-file -e origin/${{ github.base_ref }}:$f 2>/dev/null; then
+              git show origin/${{ github.base_ref }}:$f > /tmp/old.json
+              python3 scripts/check_schema_compat.py /tmp/old.json $f
+            else
+              echo "$f is a new schema - nothing to compare"
+            fi
+          done
+
+  diff:
+    if: github.event_name == 'pull_request'
+    needs: checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm }
+      - run: npm ci
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - run: npx cdk diff --all 2>&1 | tee diff.txt
+      - name: Post diff on the PR
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const diff = require('fs').readFileSync('diff.txt', 'utf8').slice(0, 60000);
+            await github.rest.issues.createComment({
+              ...context.repo, issue_number: context.issue.number,
+              body: '### cdk diff\n```\n' + diff + '\n```',
+            });
+
+  deploy:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: checks
+    runs-on: ubuntu-latest
+    environment: lab   # add "required reviewers" on this environment for a manual approval gate
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm }
+      - run: npm ci
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - run: npx cdk deploy CcLab-Storage CcLab-Schema --require-approval never

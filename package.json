@@ -1,0 +1,31 @@
+{
+  "name": "cloudcycle-lab",
+  "version": "0.1.0",
+  "private": true,
+  "bin": {
+    "cloudcycle-lab": "bin/app.js"
+  },
+  "scripts": {
+    "build": "tsc",
+    "watch": "tsc -w",
+    "synth": "cdk synth",
+    "test": "jest",
+    "check:validator": "ts-node test/validate.check.ts",
+    "check:schema": "python3 scripts/check_schema_compat.py"
+  },
+  "devDependencies": {
+    "@types/aws-lambda": "^8.10.145",
+    "@types/node": "^22.0.0",
+    "aws-cdk": "^2.170.0",
+    "esbuild": "^0.24.0",
+    "ts-node": "^10.9.2",
+    "typescript": "~5.6.0"
+  },
+  "dependencies": {
+    "@aws-sdk/client-s3": "^3.700.0",
+    "@aws-sdk/client-sns": "^3.1191.0",
+    "@aws-sdk/client-sqs": "^3.1191.0",
+    "aws-cdk-lib": "^2.170.0",
+    "constructs": "^10.4.0"
+  }
+}
