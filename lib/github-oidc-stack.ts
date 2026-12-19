@@ -20,10 +20,15 @@ export class GithubOidcStack extends cdk.Stack {
   constructor(scope: Construct, id: string, props: GithubOidcStackProps) {
     super(scope, id, props);
 
-    const provider = new iam.OpenIdConnectProvider(this, 'GithubProvider', {
-      url: 'https://token.actions.githubusercontent.com',
-      clientIds: ['sts.amazonaws.com'],
-    });
+    // Reuse the account's existing GitHub OIDC provider if one is passed in
+    // (-c githubOidcProviderArn=...); an account can only have one per URL.
+    const existingArn: string | undefined = this.node.tryGetContext('githubOidcProviderArn');
+    const provider = existingArn
+      ? iam.OpenIdConnectProvider.fromOpenIdConnectProviderArn(this, 'GithubProvider', existingArn)
+      : new iam.OpenIdConnectProvider(this, 'GithubProvider', {
+          url: 'https://token.actions.githubusercontent.com',
+          clientIds: ['sts.amazonaws.com'],
+        });
 
     const role = new iam.Role(this, 'GithubDeployRole', {
       roleName: 'cclab-github-deploy',
