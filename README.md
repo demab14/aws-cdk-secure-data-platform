@@ -1,110 +1,226 @@
-# WordPress + MySQL Migration to AWS
+# AWS CDK Secure Data Platform
 
-A hands-on cloud engineering project: rebuilding a legacy WordPress site and its MySQL database on AWS, using Terraform for infrastructure and Ansible for configuration management.
+A small but production-shaped AWS platform built in **AWS CDK (TypeScript)**: an event-driven
+IoT-style data pipeline with **schema contracts**, a **security posture** that detects and
+auto-remediates, a locked-down **Amazon Bedrock** setup for developer AI tools, and **GitHub
+Actions deploying via OIDC** with no long-lived AWS keys.
+
+The scenario is sensor data from concrete delivery trucks (temperature, slump, drum speed)
+flowing into a data platform that data science and product teams query.
+
+![CDK](https://img.shields.io/badge/IaC-AWS%20CDK%20v2-orange) ![TypeScript](https://img.shields.io/badge/TypeScript-5.x-blue) ![CI](https://img.shields.io/badge/CI-GitHub%20Actions%20%2B%20OIDC-black) ![Region](https://img.shields.io/badge/region-eu--west--2-lightgrey)
+
+---
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-    users([Users]) -->|"HTTP/HTTPS 80/443"| alb
-    subgraph vpc["AWS VPC · 2 Availability Zones"]
-        subgraph public["Public subnets"]
-            alb[Application Load Balancer]
-            ec2["EC2<br/>WordPress · Apache · PHP"]
-            nat[NAT Gateway]
-        end
-        subgraph private["Private subnets"]
-            rds[("RDS MySQL")]
-        end
-    end
-    alb -->|"80 only"| ec2
-    ec2 -->|"3306 only"| rds
-    private -.->|outbound| nat
-    legacy[("Legacy MySQL")] -->|db-export.sh| s3[("S3 migration bucket")]
-    s3 -->|"dump (IAM role)"| ec2
-    sm[Secrets Manager] -->|"DB credentials (IAM role)"| ec2
-    cw[CloudWatch alarms] -->|notify| sns[SNS topic]
-    gha[GitHub Actions] -->|"OIDC · fmt / validate / plan"| vpc
+  subgraph Ingest["Data pipeline"]
+    GEN[Sensor generator] --> KIN[Kinesis stream]
+    KIN --> ING[Ingest Lambda<br/>TypeScript]
+    ING --> S3[(S3 data lake<br/>KMS-encrypted)]
+    ING -. failed batches .-> DLQ1[SQS DLQ]
+    S3 --> GLUE[Glue table<br/>partition projection]
+    GLUE --> ATH[Athena]
+  end
+
+  subgraph Contracts["Schema contracts"]
+    GEN2[Producers] --> BUS[EventBridge bus]
+    BUS --> VAL[Validator Lambda]
+    REG[Schema Registry] -. same schema file .- VAL
+    VAL -- invalid --> QUA[Quarantine SQS]
+  end
+
+  subgraph Security["Security posture"]
+    GD[GuardDuty] --> EB[EventBridge]
+    CT[CloudTrail] --> EB
+    EB --> SNS[SNS alerts]
+    EB --> REM[Auto-remediation Lambda]
+    SH[Security Hub]
+  end
+
+  subgraph AI["Developer AI tools"]
+    DEV[Developer role] --> BR[Bedrock<br/>EU inference profile]
+    BR --- GR[Guardrail]
+  end
+
+  subgraph CI["CI/CD"]
+    GH[GitHub Actions] -- OIDC --> ROLE[Deploy role] --> CDK[cdk deploy]
+  end
 ```
 
-- **VPC** with public and private subnets across 2 AZs
-- **EC2** (WordPress/Apache/PHP) in a public subnet, behind an **Application Load Balancer**
-- **RDS MySQL** in private subnets, reachable only from the EC2 security group
-- **NAT Gateway** for outbound internet access from private subnets
-- **S3** bucket as the transfer point for the database dump
-- **Secrets Manager** holds auto-generated DB credentials; nothing sensitive lives in tfvars
-- **IAM role** on EC2, scoped to read only the S3 dump and the DB secret
-- **CloudWatch alarms** (EC2 CPU, RDS free storage) notifying an **SNS** topic
-- **GitHub Actions** runs `terraform fmt`, `validate` and `plan` on every PR, authenticating via OIDC
+| Stack | What it builds |
+|---|---|
+| `CcLab-Storage` | Customer-managed KMS key (rotation on) and an S3 bucket with SSE-KMS, Bucket Keys, TLS-only policy, public access blocked |
+| `CcLab-Pipeline` | Kinesis → TypeScript Lambda → date-partitioned S3 → Glue table → Athena workgroup with a scan cap |
+| `CcLab-Schema` | EventBridge Schema Registry, custom bus, validator Lambda, quarantine queue for invalid events |
+| `CcLab-Security` | GuardDuty, Security Hub (AWS FSBP + CIS), CloudTrail, SNS alerts, S3 public-access auto-remediation |
+| `CcLab-Bedrock` | Developer role scoped to one model via the EU inference profile, Bedrock Guardrail, optional invocation logging |
+| `CcLab-GithubOidc` | GitHub Actions deploy role, trusted only for this repo's `main` branch, PRs and `lab` environment |
 
-Security groups are chained: internet → ALB (80/443) → EC2 (80 only) → RDS (3306 only). SSH is restricted to a single admin CIDR.
+---
 
-## Repo structure
+## What it demonstrates (with real results)
 
-```
-terraform/
-  modules/            vpc, security-groups, s3, iam, rds, ec2, secrets, monitoring
-  environments/dev/   root config wiring the modules together
-ansible/
-  inventory/          dynamic AWS EC2 inventory (aws_ec2.yml)
-  roles/              common, apache, php, mysql_client, wordpress
-  playbook.yml
-migration/
-  db-export.sh        run on the legacy server; uploads the dump to S3
-  db-import.sh        manual S3 → RDS import (Ansible does this automatically)
-.github/workflows/
-  terraform-plan.yml  fmt / validate / plan on every PR touching terraform/
-```
+### 1. Streaming data pipeline
+500 simulated readings sent through Kinesis were written by the Lambda with **0 malformed records**,
+and an Athena query returned **all 500 rows across 10 trucks**.
 
-## Prerequisites
+- **Partition projection**: Athena works out `dt=YYYY-MM-DD` partitions itself, so there's no Glue crawler to run or pay for
+- **Failure handling**: `bisectBatchOnError` isolates a bad record, limited retries, then an SQS DLQ so a shard never blocks
+- **Cost guardrails**: ARM Lambdas, S3 Bucket Keys (fewer KMS calls), 1 GB Athena scan cap per query
 
-- Terraform >= 1.5
-- AWS CLI v2 with credentials that can create VPC, EC2, RDS, IAM, S3, Secrets Manager, CloudWatch and SNS resources
-- Ansible + the `amazon.aws` collection + `boto3`/`botocore`
-- An existing EC2 key pair in your target region
+### 2. Schemas as contracts
+One JSON Schema file is the single source of truth. CDK publishes it to the **EventBridge Schema
+Registry**, and the validator Lambda checks every event against the same file.
 
-## Setup
+- 50 events sent (36 valid, 14 deliberately broken) → validator logged **exactly 36 valid / 14 violations**, all 14 quarantined with the reason (e.g. `missing required field: slumpMm`)
+- `scripts/check_schema_compat.py` runs in CI and **blocks breaking changes**: removing a field, changing a type, or adding a *required* field fails the build; adding an *optional* field passes
 
-1. **Bootstrap remote state** (one-time): create an S3 bucket and DynamoDB table, then set their names in `terraform/environments/dev/backend.tf`.
-2. **Configure variables:**
-   ```bash
-   cd terraform/environments/dev
-   cp terraform.tfvars.example terraform.tfvars   # set admin_cidr, migration_bucket_name, key_name, optional alarm_email
-   ```
-3. **Provision:** `terraform init && terraform plan && terraform apply`
-4. **Export the legacy DB to S3:**
-   ```bash
-   cd ../../../migration
-   DB_NAME=wordpress DB_USER=<user> MIGRATION_BUCKET=<bucket> ./db-export.sh
-   ```
-5. **Deploy WordPress and import the DB:**
-   ```bash
-   cd ..
-   MIGRATION_BUCKET=<bucket> ansible-playbook -i ansible/inventory/aws_ec2.yml ansible/playbook.yml \
-     --private-key ~/.ssh/<key>.pem -u ubuntu \
-     -e db_secret_id=$(terraform -chdir=terraform/environments/dev output -raw db_secret_id)
-   ```
-6. Open the ALB DNS name from the Terraform output to confirm the site is live.
+### 3. Security posture: prevent, detect, respond
+- **Prevent**: least-privilege roles generated by CDK, KMS everywhere, TLS-only resource policies, S3 Block Public Access
+- **Detect**: GuardDuty and Security Hub, with every HIGH finding routed through EventBridge to SNS
+- **Respond**: if anyone removes S3 Block Public Access, a Lambda **restores it within seconds** and sends an alert naming the IAM principal and source IP. The function checks current state first, so its own fix doesn't trigger an endless loop.
+- Runbook: [`docs/runbook-leaked-iam-key.md`](docs/runbook-leaked-iam-key.md)
 
-## Cleanup
+### 4. Bedrock for developer AI tools
+- Developer role can invoke **only** the approved model, through the **EU Geo inference profile**, so requests stay in EU regions
+- Tested: an unapproved model was **denied by IAM** (`no identity-based policy allows bedrock:InvokeModel`)
+- **Guardrail** blocks AWS keys, secrets and passwords and masks emails and phone numbers. Tested with AWS's documented example access key → `GUARDRAIL_INTERVENED`
+- Invocation logging (S3 + CloudWatch) is built in and switched on with a context flag
+
+### 5. CI/CD with OIDC
+GitHub Actions assumes an AWS role using OIDC, so **no AWS keys are stored in GitHub**.
+
+- Pull requests: type check, validator tests, schema compatibility check, `cdk diff` posted as a PR comment
+- Merge to `main`: deploy runs only after **manual approval** in the `lab` environment
+- The deploy role can only assume the CDK bootstrap roles
+
+---
+
+## Problems I hit and how I solved them
+
+These were the most useful part of the build.
+
+**GitHub OIDC kept returning "Not authorized to perform sts:AssumeRoleWithWebIdentity".**
+AWS checks three things: the provider, the audience and the subject. The provider and audience
+were correct. **CloudTrail's `AssumeRoleWithWebIdentity` events** showed the subject GitHub was
+actually sending, and it differed from the trust policy in two ways:
+1. Jobs that run in a GitHub **environment** present `…:environment:lab`, not the branch ref.
+2. The repo uses GitHub's **immutable subject** format, which includes owner and repo IDs
+   (`repo:owner@<id>/repo@<id>:…`). It's more secure, because it survives renames and stops anyone
+   recreating a deleted repo to use the role.
+
+I matched the trust policy to those exact subjects rather than widening it to a wildcard.
+
+**Bedrock calls were blocked at account level.** The error said "not available for this account"
+rather than IAM's "not authorized", which showed it wasn't my policy. I confirmed with
+`get-foundation-model-availability`, accepted the Marketplace agreement, and raised an AWS
+support case with the evidence, while proving the IAM and guardrail controls separately.
+
+**A CloudFormation deploy hung for 20+ minutes** on a custom resource that was never invoked, and
+the stack then went to `DELETE_FAILED`. I cleared it with `FORCE_DELETE_STACK`, then redesigned
+the stack to drop the unneeded custom resource and give the remaining one a short timeout so it
+fails fast.
+
+**Security Hub looked clean, but it wasn't.** The only critical finding was `Config.1` (AWS Config
+off). Most Security Hub controls depend on Config, so a low finding count was really a blind spot.
+
+---
+
+## Run it yourself
+
+Requirements: Node 22, AWS CLI v2, Python 3 with `boto3`, and an AWS account bootstrapped for CDK.
 
 ```bash
-cd terraform/environments/dev && terraform destroy
+npm install
+npx tsc --noEmit && npm run check:validator         # local checks, no AWS needed
+npx cdk bootstrap aws://<ACCOUNT_ID>/eu-west-2
 ```
 
-Tears down the VPC/EC2/RDS/ALB stack. The state bucket and lock table are kept for reuse.
+<details>
+<summary><b>Lab 1: storage</b></summary>
 
-## Notes
+```bash
+npx cdk deploy CcLab-Storage
+```
+</details>
 
-- DB credentials are generated with `random_password` and stored only in Secrets Manager — never in tfvars or Git.
-- `terraform.tfvars` and `.sql` dumps are gitignored; only `.tfvars.example` is tracked.
-- CI uses OIDC role assumption, not stored AWS access keys.
+<details>
+<summary><b>Lab 2: streaming pipeline</b> (destroy after use, because Kinesis is billed hourly)</summary>
 
-## Lessons learned
+```bash
+npx cdk deploy CcLab-Pipeline
+python3 scripts/sensor_generator.py kinesis --stream cclab-sensor-readings --count 500
+# then in Athena (workgroup cclab):
+#   SELECT truckid, avg(temperaturec), count(*) FROM cclab.sensor_readings
+#   WHERE dt = '<today>' GROUP BY truckid;
+npx cdk destroy CcLab-Pipeline
+```
+</details>
 
-- `mysqldump` fails against `caching_sha2_password`; `mysql_native_password` fixed it.
-- Generated passwords with characters like `(` break inline shell commands — pass them via `MYSQL_PWD`.
-- The AWS CLI on EC2 does not infer the region; set `--region` or an Ansible default.
-- Apache's default `index.html` shadows WordPress's `index.php` — remove it in the role.
-- GitHub Actions OIDC needs both the role ARN and `permissions: id-token: write`.
-- Since AWS provider v5, `aws_db_instance.id` is the resource ID, not the DB name — CloudWatch dimensions need `.identifier`.
+<details>
+<summary><b>Lab 3: schema contracts</b></summary>
+
+```bash
+npx cdk deploy CcLab-Schema
+python3 scripts/sensor_generator.py eventbridge --bus cclab-bus --count 50 --bad-ratio 0.2
+python3 scripts/check_schema_compat.py OLD.json NEW.json    # exit 1 on breaking change
+```
+</details>
+
+<details>
+<summary><b>Lab 4: security posture</b></summary>
+
+```bash
+npx cdk deploy CcLab-Security -c alertEmail=<your-email>
+# Already have GuardDuty / Security Hub / a trail? add:
+#   -c enableGuardDuty=false -c enableSecurityHub=false -c createTrail=false
+aws s3 mb s3://cclab-public-test-$RANDOM
+aws s3api delete-public-access-block --bucket <that-bucket>   # watch it get restored
+```
+</details>
+
+<details>
+<summary><b>Lab 5: Bedrock</b></summary>
+
+```bash
+npx cdk deploy CcLab-Bedrock                                   # logging off by default
+npx cdk deploy CcLab-Bedrock -c enableInvocationLogging=true   # turn logging on
+python3 scripts/invoke_bedrock.py --guardrail-id <GuardrailId> --prompt "Explain Kinesis vs EventBridge"
+```
+The model is set in `cdk.json` (`bedrockModelId`). The stack uses the `eu.` inference profile by default.
+</details>
+
+<details>
+<summary><b>Lab 6: GitHub Actions + OIDC</b></summary>
+
+```bash
+# Find your repo's subject prefix (GitHub may use the immutable format):
+gh api repos/<owner>/<repo>/actions/oidc/customization/sub
+
+npx cdk deploy CcLab-GithubOidc \
+  -c githubRepo=<owner>/<repo> \
+  -c githubSubPrefix=<sub_claim_prefix from above> \
+  -c githubOidcProviderArn=<existing provider ARN, if your account already has one>
+
+gh secret set AWS_DEPLOY_ROLE_ARN --body "<GithubDeployRoleArn output>"
+```
+Create a `lab` environment in the repo settings with yourself as a required reviewer.
+</details>
+
+---
+
+## Cost
+
+Run as described (pipeline destroyed after each session), the whole build cost **well under £5**.
+GuardDuty and Security Hub have 30-day free trials, so disable them when you're done.
+`npx cdk destroy --all` removes everything.
+
+## What I'd add for production
+
+Multi-account setup with AWS Organizations and SCPs; AWS Config in every account and region;
+Firehose to Parquet instead of JSON; a full JSON Schema validator (Ajv); SSO permission sets
+instead of IAM users; a tighter CDK bootstrap execution policy instead of `AdministratorAccess`;
+Bedrock invocation logs feeding ISO 27001 evidence collection.
